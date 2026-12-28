@@ -16,7 +16,25 @@ import { useStore } from './store'
 const PREFIX = 'enc:v1:'
 const ALGO = 'aes-256-gcm'
 
+/**
+ * 解密失败的信号。
+ * ★ 必须与「值为空」严格区分：配置层据此判断「字段存在但解不开」，
+ *   从而拒绝把站点重置成默认密码（否则 SECRET_KEY 一变，
+ *   任何人都能用 admin123 登进后台）。
+ */
+export class DecryptError extends Error {
+  constructor(public readonly reason: string) {
+    super(reason)
+    this.name = 'DecryptError'
+  }
+}
+
 let cachedKey: Buffer | null = null
+
+/** 清空主密钥缓存（仅供自测验证「换密钥后解密必须失败」） */
+export function resetMasterKeyForTest(): void {
+  cachedKey = null
+}
 
 /** 读取或生成主密钥（32 字节） */
 export async function masterKey(): Promise<Buffer> {
@@ -58,21 +76,52 @@ export async function encrypt(plain: string): Promise<string> {
   return PREFIX + [iv.toString('base64'), tag.toString('base64'), enc.toString('base64')].join(':')
 }
 
-/** 解密；非本格式或解密失败时原样返回（兼容历史明文数据） */
+/**
+ * 解密；非本格式（明文历史数据）原样返回，格式损坏或解密失败抛 DecryptError。
+ *
+ * ★ 绝不把密文当明文返回：上层会把这个返回值当凭证直接使用（如 bcrypt 哈希），
+ *   返回密文会让任何密码都验证失败，且日志里看不到线索。
+ * ★ 也绝不静默返回空串：空串会被配置层误判为「从未设置过」，
+ *   从而把敏感配置重置为默认值（管理员密码会退回 admin123，
+ *   任何人都能登录后台）。所以必须抛错，由配置层决定如何处理。
+ */
 export async function decrypt(payload: string): Promise<string> {
   if (!payload) return ''
+  // 明文（历史数据或非敏感键）：原样返回
   if (!payload.startsWith(PREFIX)) return payload
+
+  const parts = payload.slice(PREFIX.length).split(':')
+  if (parts.length !== 3) {
+    throw new DecryptError(
+      `密文格式损坏：期望 3 段（iv:tag:data），实际 ${parts.length} 段`
+    )
+  }
+
+  const [ivB64, tagB64, dataB64] = parts as [string, string, string]
+  if (!ivB64 || !tagB64 || !dataB64) {
+    throw new DecryptError('密文存在空段')
+  }
+
+  const iv = Buffer.from(ivB64, 'base64')
+  const tag = Buffer.from(tagB64, 'base64')
+  // AES-GCM 的 iv 为 12 字节、authTag 为 16 字节，尺寸不对说明数据已被改坏
+  if (iv.length !== 12 || tag.length !== 16) {
+    throw new DecryptError(
+      `密文参数尺寸异常（iv=${iv.length} 字节应为 12，tag=${tag.length} 字节应为 16），数据疑似被改动`
+    )
+  }
+
   try {
-    const [ivB64, tagB64, dataB64] = payload.slice(PREFIX.length).split(':')
-    if (!ivB64 || !tagB64 || dataB64 === undefined) return payload
     const key = await masterKey()
-    const decipher = createDecipheriv(ALGO, key, Buffer.from(ivB64, 'base64'))
-    decipher.setAuthTag(Buffer.from(tagB64, 'base64'))
+    const decipher = createDecipheriv(ALGO, key, iv)
+    decipher.setAuthTag(tag)
     const out = Buffer.concat([decipher.update(Buffer.from(dataB64, 'base64')), decipher.final()])
     return out.toString('utf8')
-  } catch {
-    // 主密钥变更或数据损坏：返回空串而非密文，避免把乱码当凭证用
-    return ''
+  } catch (e: any) {
+    if (e instanceof DecryptError) throw e
+    throw new DecryptError(
+      '解密失败：主密钥已变更或数据损坏。若曾更换 SECRET_KEY，需用旧密钥解密后重新保存这些敏感配置。'
+    )
   }
 }
 

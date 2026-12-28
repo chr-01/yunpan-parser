@@ -71,9 +71,13 @@ export async function pick(platform: string): Promise<Account | null> {
   if (!usable.length) return null
 
   const { row, acc } = usable[0]!
-  const cookie = await decrypt(row.cookie || '')
-  if (row.cookie && cookie === '') {
-    // 解密失败（主密钥变更）：该凭证不可用，跳过
+  // ★ decrypt 现在对损坏数据抛 DecryptError：按「该凭证不可用」处理并跳过，
+  //   不能让单个坏凭证把整个解析接口打成 500。
+  let cookie = ''
+  try {
+    cookie = await decrypt(row.cookie || '')
+  } catch (e: any) {
+    console.error(`[yunpan][accounts] 凭证 #${acc.id} 的 Cookie 解密失败：${e?.message || e}，已跳过该凭证`)
     return null
   }
   let extra: Record<string, any> = {}
@@ -139,7 +143,13 @@ export async function list(platform = ''): Promise<AccountView[]> {
   const rows = await loadAll(platform)
   const out: AccountView[] = []
   for (const row of rows) {
-    const cookie = await decrypt(row.cookie || '')
+    // ★ 损坏的凭证不应让整个后台列表 500：按「无法读取」处理，后台会显示为空
+    let cookie = ''
+    try {
+      cookie = await decrypt(row.cookie || '')
+    } catch (e: any) {
+      console.error(`[yunpan][accounts] 凭证 #${row.id} 的 Cookie 解密失败：${e?.message || e}`)
+    }
     let extra: Record<string, any> = {}
     try {
       const parsed = JSON.parse((await decrypt(row.extra || '')) || '{}')

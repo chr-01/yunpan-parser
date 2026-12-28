@@ -94,6 +94,33 @@ async function main(): Promise<void> {
     ok(Crypto.readableKey() !== k1, '两次生成不同')
     ok(Crypto.safeEqual('abc', 'abc') && !Crypto.safeEqual('abc', 'abd'), '常量时间比较')
     ok(Crypto.sha256('x').length === 64, 'sha256 长度')
+
+    // ---- 回归：损坏密文必须抛错，绝不能静默返回密文或空串 ----
+    // 生产事故：Redis 里 admin_password_hash 的密文被改坏（只有 iv:tag 两段，缺 data），
+    // 旧实现原样返回密文 → 拿乱码当 bcrypt 哈希 → 任何密码都失败且无任何报错线索。
+    const broken = 'enc:v1:0dEzAm/DTNjZ5KIw+SAaq9tRPjN9OUKIaJzZrPA==:xdyFED8g9KRBNiQCMzEuFAhMjuEc+3vljn9NPYrsdJd8c3GQ8fny7GXg+a1b0OBzZfoIFwPpYUX3+njv'
+    let threw = false
+    let ret: any = null
+    try { ret = await Crypto.decrypt(broken) } catch { threw = true }
+    ok(threw, '缺 data 段的密文必须抛错')
+    ok(ret === null, '绝不返回密文本身（否则会被当凭证用）')
+
+    // iv / tag 尺寸不对也必须拒绝
+    let threw2 = false
+    try { await Crypto.decrypt('enc:v1:' + Buffer.alloc(8).toString('base64') + ':' + Buffer.alloc(60).toString('base64') + ':AAAA') } catch { threw2 = true }
+    ok(threw2, 'iv/tag 尺寸异常的密文必须抛错')
+
+    // 换主密钥 → 解密失败也必须抛错（而不是静默返回空串导致重置为默认密码）
+    const enc2 = await Crypto.encrypt('secret-value')
+    const savedKey = process.env.SECRET_KEY
+    process.env.SECRET_KEY = 'a-completely-different-master-key'
+    // 强制清掉缓存的主密钥
+    ;(Crypto as any).resetMasterKeyForTest?.()
+    let threw3 = false
+    try { await Crypto.decrypt(enc2) } catch { threw3 = true }
+    process.env.SECRET_KEY = savedKey
+    ;(Crypto as any).resetMasterKeyForTest?.()
+    ok(threw3, '主密钥变更导致解密失败必须抛错')
   }
 
   // ------------------------------------------------------------------ 密码

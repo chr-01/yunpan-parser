@@ -60,17 +60,41 @@ const SETTINGS_KEY = 'yp:settings'
 
 let cache: Record<string, any> | null = null
 
+/**
+ * 敏感配置解密失败的记录（键 → 原因）。
+ * ★ 用于区分「字段不存在」与「字段存在但解不开」：
+ *   后者绝不能被当成「从未设置过」而重置为默认值 ——
+ *   否则 SECRET_KEY 一变，管理员密码就退回 admin123，任何人都能登进后台。
+ */
+export const DECRYPT_FAILURES = new Map<string, string>()
+
 /** 读取全部配置（敏感值已解密） */
 export async function allConfig(): Promise<Record<string, any>> {
   if (cache) return cache
 
   const merged: Record<string, any> = { ...DEFAULTS }
+  DECRYPT_FAILURES.clear()
   try {
     const raw = await useStore().hgetall(SETTINGS_KEY)
     for (const [k, v] of Object.entries(raw)) {
       if (v === '' || v === undefined) continue
       const isSecret = (SECRET_KEYS as readonly string[]).includes(k)
-      merged[k] = isSecret ? await decrypt(v) : decode(v)
+      if (isSecret) {
+        try {
+          merged[k] = await decrypt(v)
+        } catch (e: any) {
+          // ★ 记录失败原因；值留空但不写入 merged，
+          //   这样 getConfig 会拿到 DEFAULTS 里的值 —— 对管理员密码而言 DEFAULTS 无此键，
+          //   因此 ensureAdminPassword 能识别出「这是解密失败，不是从未设置」。
+          DECRYPT_FAILURES.set(k, e?.message || String(e))
+          console.error(
+            `[yunpan][config] 敏感配置 ${k} 解密失败：${e?.message || e}。` +
+              '该键不会被重置为默认值，请到 Upstash 控制台删除该字段后重新部署，或在后台重新保存。'
+          )
+        }
+      } else {
+        merged[k] = decode(v)
+      }
     }
   } catch (e) {
     console.warn('[yunpan] 读取配置失败，使用默认值：', (e as Error).message)
@@ -82,6 +106,11 @@ export async function allConfig(): Promise<Record<string, any>> {
 
   cache = merged
   return merged
+}
+
+/** 某敏感键是否「存在但解密失败」（与「从未设置」严格区分） */
+export function isDecryptFailed(key: string): boolean {
+  return DECRYPT_FAILURES.has(key)
 }
 
 function decode(raw: string): any {

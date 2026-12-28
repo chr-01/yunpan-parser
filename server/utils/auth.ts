@@ -10,7 +10,7 @@
 // bcryptjs 2.x 是 CJS 包，Node ESM 下取不到具名导出，统一走默认导入
 import bcrypt from 'bcryptjs'
 import { randomToken, safeEqual, sha256 } from './crypto'
-import { intConfig, strConfig, setConfig } from './config'
+import { intConfig, strConfig, setConfig, allConfig, isDecryptFailed } from './config'
 import { useStore, now } from './store'
 
 const { compareSync, hashSync } = bcrypt
@@ -41,11 +41,28 @@ export function hashPassword(plain: string): string {
 /**
  * 首次启动引导：管理员密码哈希为空时，写入默认密码 admin123 的哈希。
  * ★ 只在「从未设置过」时触发；之后一律以后台 / 环境变量为准。
+ *
+ * ★ 安全要点：必须区分「字段不存在」与「字段存在但解密失败」。
+ *   若是后者（Redis 里密文损坏、或 SECRET_KEY 变更），绝不能写默认密码 ——
+ *   否则任何人都能用 admin123 登进后台。此时应保持「无法登录」状态并告警，
+ *   逼部署者去 Upstash 控制台删掉那个损坏字段。
  */
 export async function ensureAdminPassword(): Promise<void> {
+  await allConfig() // 确保配置已加载、DECRYPT_FAILURES 已填充
+
+  if (isDecryptFailed('admin_password_hash')) {
+    console.error(
+      '[yunpan][auth] 管理员密码哈希存在但解密失败，已拒绝写入默认密码（否则任何人可用 admin123 登录）。\n' +
+        '  处理办法：到 Upstash 控制台删除 yp:settings 里的 admin_password_hash 字段，然后重新部署。\n' +
+        '  若曾更换 SECRET_KEY，则需用旧密钥解密后重新保存。'
+    )
+    return
+  }
+
   const existing = await strConfig('admin_password_hash', '')
   if (existing) return
   await setConfig('admin_password_hash', hashPassword('admin123'), true)
+  console.warn('[yunpan][auth] 已写入默认管理员密码 admin123，请登录后立即在「安全设置」里修改。')
 }
 
 // ------------------------------------------------------------------ 登录
@@ -98,7 +115,24 @@ export async function login(username: string, password: string, ip: string): Pro
   }
 
   const cfgUser = await strConfig('admin_username', 'admin')
+
+  // ★ 密码哈希存在但解不开：给部署者明确提示，而不是含糊的「账号或密码错误」。
+  //   注意不计入失败次数 —— 这不是用户输错密码。
+  if (isDecryptFailed('admin_password_hash')) {
+    return {
+      ok: false,
+      message:
+        '管理员密码数据已损坏，无法验证。请到 Upstash 控制台删除 yp:settings 里的 admin_password_hash 字段后重新部署。'
+    }
+  }
+
   const cfgHash = await strConfig('admin_password_hash', '')
+  if (!cfgHash) {
+    return {
+      ok: false,
+      message: '尚未初始化管理员密码，请重新部署一次以写入默认密码。'
+    }
+  }
 
   const userOk = safeEqual(cfgUser, (username || '').trim())
   const passOk = verifyPassword(password || '', cfgHash)
