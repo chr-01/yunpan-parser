@@ -18,6 +18,8 @@ export interface ResultRowItem {
   note: string
   url: string
   error: string
+  size?: number
+  headers?: Record<string, string>
 }
 
 defineProps<{
@@ -35,11 +37,15 @@ defineProps<{
   batchRunning: boolean
   /** 是否还有可解析的文件（用于「解析全部」按钮） */
   canResolveAll: boolean
+  /** 已取到直链的文件数（用于「推送到下载器」按钮） */
+  readyCount: number
 }>()
 
 const emit = defineEmits<{
   (e: 'resolve', index: number): void
   (e: 'resolve-all'): void
+  (e: 'push-one', index: number): void
+  (e: 'push-all'): void
 }>()
 
 const toast = useToast()
@@ -67,6 +73,14 @@ async function onCopy(index: number, url: string) {
       <span v-if="countText" class="badge gray">{{ countText }}</span>
       <span v-if="truncated" class="badge warn">文件过多，已截断显示</span>
       <span class="spacer"></span>
+      <button
+        v-if="readyCount > 0"
+        class="btn btn-ghost btn-sm"
+        type="button"
+        @click="emit('push-all')"
+      >
+        推送到下载器
+      </button>
       <button
         v-if="canResolveAll"
         class="btn btn-primary btn-sm"
@@ -128,6 +142,14 @@ async function onCopy(index: number, url: string) {
               @click="onCopy(row.index, row.url)"
             >
               {{ copiedIndex === row.index ? '已复制' : '复制直链' }}
+            </button>
+            <button
+              class="btn btn-ghost btn-sm"
+              type="button"
+              title="推送到 Motrix / Aria2 等下载器"
+              @click="emit('push-one', row.index)"
+            >
+              推送
             </button>
             <a
               class="btn btn-ghost btn-sm"

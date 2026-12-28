@@ -9,6 +9,7 @@
 import { apiFetch } from '~/composables/useApi'
 import { useToast } from '~/composables/useToast'
 import { useTheme } from '~/composables/useTheme'
+import type { DownloadTask } from '~/composables/useDownloader'
 
 interface SiteInfo {
   site: {
@@ -59,6 +60,45 @@ const keyTipErr = ref(false)
 
 const showDisclaimer = ref(false)
 const disclaimerAgreed = ref(false)
+
+/** 「推送到下载器」弹窗：只放已取到直链的行 */
+const showPushModal = ref(false)
+const pushTasks = ref<Array<DownloadTask & { index: number }>>([])
+
+/** 已取到直链的文件数 */
+const readyCount = computed(() => rows.value.filter((r) => r.url).length)
+
+function toPushTask(row: any): DownloadTask & { index: number } {
+  return {
+    index: row.index,
+    url: String(row.url ?? ''),
+    filename: String(row.name ?? ''),
+    size: Number(row.size ?? 0) || 0,
+    headers: (row.headers ?? {}) as Record<string, string>
+  }
+}
+
+/** 推送全部已取到直链的文件 */
+function openPushAll() {
+  const list = rows.value.filter((r) => r.url).map(toPushTask)
+  if (!list.length) {
+    toast.warn('还没有可推送的直链，请先解析直链')
+    return
+  }
+  pushTasks.value = list
+  showPushModal.value = true
+}
+
+/** 只推送某一个文件 */
+function openPushOne(index: number) {
+  const row = rows.value.find((r) => r.index === index)
+  if (!row || !row.url) {
+    toast.warn('该文件还没有直链')
+    return
+  }
+  pushTasks.value = [toPushTask(row)]
+  showPushModal.value = true
+}
 
 const turnstileRef = ref<{ reset: () => void } | null>(null)
 
@@ -291,7 +331,16 @@ async function resolveIndexes(indexes: number[], autoContinue = false) {
   rows.value = rows.value.map((row) => {
     const l = linkMap.get(row.index)
     if (l) {
-      return { ...row, url: String(l.url ?? ''), note: String(l.note ?? ''), error: '' }
+      // ★ headers 必须一起回填：网盘直链常校验 UA / Referer，
+      //   推送到下载器时要用它构造 aria2 的 header 参数。
+      return {
+        ...row,
+        url: String(l.url ?? ''),
+        note: String(l.note ?? ''),
+        error: '',
+        headers: (l.headers ?? {}) as Record<string, string>,
+        size: Number(l.size ?? row.size ?? 0) || 0
+      }
     }
     if (errMap[row.index]) return { ...row, error: errMap[row.index] }
     return row
@@ -590,8 +639,11 @@ onBeforeUnmount(() => {
       :resolving="resolving"
       :batch-running="batchRunning"
       :can-resolve-all="canResolveAll"
+      :ready-count="readyCount"
       @resolve="resolveOne"
       @resolve-all="resolveAll"
+      @push-one="openPushOne"
+      @push-all="openPushAll"
     />
 
     <footer>
@@ -631,6 +683,9 @@ onBeforeUnmount(() => {
       <button class="btn btn-primary" type="button" @click="confirmKey">验证并继续解析</button>
     </template>
   </BaseModal>
+
+  <!-- 模态框：推送到下载器 -->
+  <PushModal v-model="showPushModal" :tasks="pushTasks" />
 
   <!-- 模态框：使用声明 -->
   <BaseModal
