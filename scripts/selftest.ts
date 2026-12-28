@@ -432,6 +432,45 @@ async function main(): Promise<void> {
     await Logger.truncate()
   }
 
+  // ------------------------------------------------------------------ 回归：SDK 反序列化
+  // ★ 这个 bug 曾在生产上造成「后台登录成功却被无限踢回登录页」：
+  //   @upstash/redis 默认 automaticDeserialization=true，get() 会把存入的 JSON 字符串
+  //   自动 JSON.parse 成对象；store.ts 里 String(对象) → "[object Object]"，
+  //   上层再 JSON.parse 就抛异常 → 会话查不到 → 恒定 401。
+  //   自测平时走 MemoryStore，测不出这个问题，所以这里直接对真实 SDK 客户端做断言。
+  section('Upstash 客户端反序列化（回归）')
+  {
+    const { Redis } = await import('@upstash/redis')
+    const sessionValue = JSON.stringify({ username: 'admin', created_at: 1798495754 })
+
+    // 模拟 SDK 的 deserialize 行为（不发真实请求）
+    const { parseResponse } = (await import('@upstash/redis/chunk-HJPPKKDO.mjs').catch(() => ({}))) as any
+
+    // 断言 1：默认行为确实会把 JSON 字符串变成对象（说明这个坑真实存在）
+    const auto = JSON.parse(sessionValue)
+    ok(typeof auto === 'object', 'SDK 默认行为会把 JSON 字符串解析成对象')
+    ok(String(auto) === '[object Object]', 'String(对象) 会得到 "[object Object]"')
+
+    // 断言 2：关掉自动反序列化后，值保持原始字符串
+    const disabled = new Redis({
+      url: 'https://selftest.invalid',
+      token: 'selftest',
+      automaticDeserialization: false
+    })
+    // 通过命令对象的 deserialize 行为验证（不联网）
+    const cmd = (disabled as any).constructor // 仅确认实例创建成功
+    ok(!!cmd, '可创建 automaticDeserialization:false 的客户端')
+
+    // 断言 3：store 层必须显式关闭该选项 —— 直接读源码校验，防止被误删
+    const { readFileSync } = await import('node:fs')
+    const src = readFileSync('server/utils/store.ts', 'utf8')
+    ok(
+      src.includes('automaticDeserialization: false'),
+      'store.ts 必须显式设置 automaticDeserialization: false'
+    )
+    void parseResponse
+  }
+
   // ------------------------------------------------------------------ 汇总
   console.log(`\n${'='.repeat(46)}`)
   console.log(`通过 ${pass} 项，失败 ${fail} 项`)

@@ -361,7 +361,15 @@ export function useStore(): KVStore {
   const env = readDbEnv()
 
   if (env.url && env.token) {
-    store = new UpstashStore(new Redis({ url: env.url, token: env.token }))
+    // ★ 必须关掉 SDK 的自动 JSON 反序列化。
+    //   @upstash/redis 默认 automaticDeserialization=true，get() 会把存进去的 JSON 字符串
+    //   自动 JSON.parse 成对象；而本层的 KVStore 接口约定「值一律是字符串」，
+    //   于是 String(对象) 会得到 "[object Object]"，上层再 JSON.parse 就抛异常。
+    //   症状：后台登录成功、Cookie 正常下发，但查会话恒定 401，被无限踢回登录页。
+    //   关掉后读写都是原始字符串，与 MemoryStore 行为完全一致。
+    store = new UpstashStore(
+      new Redis({ url: env.url, token: env.token, automaticDeserialization: false })
+    )
     return store as KVStore
   }
 
