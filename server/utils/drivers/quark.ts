@@ -31,6 +31,34 @@ const TEMP_DIR = 'YunX临时转存'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
+/**
+ * ★ 登录态直链的下载请求头必须带 Cookie，否则 CDN 直接 412。
+ *
+ * 夸克直链签名绑定「取链那一刻」的 Cookie：下载时若不带，或带的是过期那份，
+ * CDN 一律 412 Precondition Failed（同类缺陷见 AlistGo/alist#830）。
+ * 因此这里把登录 Cookie 与取链响应 Set-Cookie 里刷新的 __puus / __pugs 合并，
+ * 用最新那份去下载。
+ *
+ * @param cookie 账号登录 Cookie
+ * @param res    file/download 的响应（可能下发刷新的 __puus）
+ */
+function mergeDownloadCookie(cookie: string, res: Http.HttpResponse): string {
+  const base = cookie.trim()
+  const fresh = Http.setCookies(res)
+  const overrides = ['__puus', '__pugs', '__puus_v', '__pugs_v']
+    .filter((k) => fresh[k])
+    .map((k) => `${k}=${fresh[k]}`)
+  if (!overrides.length) return base
+
+  // 去掉 base 里同名的旧值，再用响应里的新值覆盖，避免发两份 __puus
+  const drop = new Set(overrides.map((o) => o.split('=')[0]!))
+  const kept = base
+    .split(';')
+    .map((s) => s.trim())
+    .filter((s) => s && !drop.has(s.split('=')[0] ?? ''))
+  return [...kept, ...overrides].join('; ')
+}
+
 export class QuarkDriver implements Driver {
   platform() {
     return 'kk'
@@ -167,7 +195,12 @@ export class QuarkDriver implements Driver {
       url: item.download_url,
       filename: item.filename,
       size: item.size,
-      headers: { Referer: REFERER, 'User-Agent': UA },
+      // ★ 必须带 Cookie：夸克 CDN 校验登录态，缺了直接 412（下载器表现为速度恒为 0）
+      headers: {
+        Referer: REFERER,
+        'User-Agent': UA,
+        Cookie: mergeDownloadCookie(cookie, res)
+      },
       note: '登录态免转存'
     }
   }
@@ -205,7 +238,12 @@ export class QuarkDriver implements Driver {
       url: item.download_url,
       filename: item.filename,
       size: item.size,
-      headers: { Referer: REFERER, 'User-Agent': UA },
+      // ★ 同样必须带 Cookie（转存后取到的直链也是登录态签名）
+      headers: {
+        Referer: REFERER,
+        'User-Agent': UA,
+        Cookie: mergeDownloadCookie(cookie, res)
+      },
       note: '登录态转存' + (cleanup ? '（已清理）' : `（临时文件保留于「${TEMP_DIR}」）`)
     }
   }
