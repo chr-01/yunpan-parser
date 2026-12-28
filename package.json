@@ -1,0 +1,31 @@
+{
+  "name": "yunpan-parser",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "网盘链接解析工具（夸克/百度/迅雷）· Nuxt 3 + Vue 3 + Upstash Redis，一键部署 Vercel",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "nuxt dev",
+    "prebuild": "node scripts/check-db-env.mjs",
+    "build": "nuxt build",
+    "preview": "nuxt preview",
+    "postinstall": "nuxt prepare",
+    "test": "tsx scripts/selftest.ts"
+  },
+  "dependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@upstash/redis": "^1.34.0",
+    "bcryptjs": "^2.4.3",
+    "nuxt": "^3.15.0",
+    "vue": "^3.5.13",
+    "vue-router": "^4.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

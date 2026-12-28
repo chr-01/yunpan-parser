@@ -1,0 +1,23 @@
+# 统一换行：仓库内一律 LF，避免 Windows 检出产生 CRLF 差异
+* text=auto eol=lf
+
+# 明确按文本处理
+*.js    text
+*.mjs   text
+*.ts    text
+*.vue   text
+*.css   text
+*.json  text
+*.md    text
+*.example text
+.gitignore text
+
+# 二进制：不做换行转换
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.ico   binary
+*.svg   text
+*.woff  binary
+*.woff2 binary
