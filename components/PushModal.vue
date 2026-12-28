@@ -12,6 +12,7 @@ import {
   pushTasks,
   isRpcConfirmed,
   markRpcConfirmed,
+  validateMinSplitSize,
   RPC_PRESETS,
   DEFAULT_CONNECTIONS,
   type DownloadTask,
@@ -99,6 +100,9 @@ const pickedTasks = computed(() => props.tasks.filter((t) => picked.value.has(t.
 /** 选中的任务里，有没有还没直链的 */
 const missingLink = computed(() => props.tasks.filter((t) => !t.url).length)
 
+/** 最小分片填错时的提示（空串表示没问题） */
+const minSplitError = computed(() => validateMinSplitSize(cfg.value.minSplitSize))
+
 /** 改了地址/密钥后，首次使用需重新测试 */
 function onEndpointChange() {
   activePreset.value = 'custom'
@@ -132,6 +136,10 @@ async function onPush() {
   }
   if (firstTime.value && !verified.value) {
     toast.warn('首次使用请先点「测试连接」确认下载器可用')
+    return
+  }
+  if (minSplitError.value) {
+    toast.warn(`最小分片${minSplitError.value}`)
     return
   }
   if (!pickedTasks.value.length) {
@@ -270,6 +278,34 @@ function close() {
     </div>
 
     <div class="form-row">
+      <label for="rpc-split">最小分片</label>
+      <input
+        id="rpc-split"
+        v-model="cfg.minSplitSize"
+        class="input mono"
+        type="text"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="留空则跟随下载器（默认 1M）"
+        :class="{ invalid: !!minSplitError }"
+      />
+      <div v-if="minSplitError" class="tip err-tip">✕ 最小分片{{ minSplitError }}</div>
+      <div class="tip">
+        <b>实际连接数由它决定，不是线程数。</b>aria2 的连接数不会超过分片数，而分片数取决于最小分片：下载器默认
+        <code>1M</code>，实测一个 28MB 文件只跑出 11 个连接；改成 <code>256K</code> 能跑到 50 个。
+        留空即跟随下载器设置。
+      </div>
+      <div class="tip warn-tip">
+        <b>⚠ 改小可能被网盘 CDN 拒绝。</b>网盘直链的 CDN 不一定支持任意粒度的 Range
+        请求，分片切太碎可能返回 416、忽略 Range 直接给全量，甚至下载失败或更慢。
+        <b>留空最稳</b>；确实需要更多连接时，先小范围试用确认该网盘能接受。
+      </div>
+      <div class="tip">
+        可填范围 <code>16K</code> ~ <code>1G</code>（aria2 实测下限与上限）。
+      </div>
+    </div>
+
+    <div class="form-row">
       <label for="rpc-dir">下载目录</label>
       <input
         id="rpc-dir"
@@ -383,8 +419,8 @@ function close() {
       <button
         class="btn btn-primary"
         type="button"
-        :disabled="pushing || !pickedTasks.length || (firstTime && !verified)"
-        :title="firstTime && !verified ? '首次使用请先测试连接' : ''"
+        :disabled="pushing || !pickedTasks.length || (firstTime && !verified) || !!minSplitError"
+        :title="firstTime && !verified ? '首次使用请先测试连接' : minSplitError ? `最小分片${minSplitError}` : ''"
         @click="onPush"
       >
         <span v-if="pushing"><span class="spinner"></span> 推送中…</span>
@@ -398,6 +434,21 @@ function close() {
 .req {
   color: var(--accent);
   font-weight: 700;
+}
+.input.invalid {
+  border-color: var(--accent);
+}
+.err-tip {
+  color: var(--accent) !important;
+  font-weight: 600;
+}
+.warn-tip {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(224, 138, 0, 0.1);
+  border: 1px solid rgba(224, 138, 0, 0.3);
+  color: var(--warn) !important;
 }
 .preset-row {
   display: flex;

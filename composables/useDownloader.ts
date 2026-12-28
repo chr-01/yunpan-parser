@@ -32,6 +32,20 @@ export interface RpcConfig {
   dir: string
   /** 单任务线程数，0 表示不指定 */
   connections: number
+  /**
+   * 最小分片大小，留空跟随下载器。
+   *
+   * ★ 这才是连接数的真正闸门：aria2 的连接数 ≤ 分片数，而分片数由
+   *   min-split-size 与 piece-length 决定。实测（aria2-next 3.1.5，28MB 文件）：
+   *     min-split-size=1M   → 峰值 11 连接
+   *     min-split-size=256K → 峰值 50 连接
+   *   下载器出厂默认 1M，所以线程数填 256 实际只用得上 10 个左右。
+   *
+   * ★ 留空是刻意的默认值：网盘直链 CDN 不一定支持任意粒度的 Range，
+   *   分片切太碎可能被服务端拒绝（返回 416 / 忽略 Range 直接给全量），
+   *   反而导致下载失败或速度更慢。要改请自行确认目标 CDN 的容忍度。
+   */
+  minSplitSize: string
   /** 覆盖 UA（有些网盘直链必须指定 UA 才给下载） */
   userAgent: string
 }
@@ -60,6 +74,7 @@ export function defaultRpcConfig(): RpcConfig {
     token: '',
     dir: '',
     connections: DEFAULT_CONNECTIONS,
+    minSplitSize: '',
     userAgent: ''
   }
 }
@@ -93,6 +108,7 @@ export function loadRpcConfig(): RpcConfig {
       token: String(p.token ?? ''),
       dir: String(p.dir ?? ''),
       connections: Number(p.connections ?? DEFAULT_CONNECTIONS) || 0,
+      minSplitSize: String(p.minSplitSize ?? ''),
       userAgent: String(p.userAgent ?? '')
     }
   } catch {
@@ -137,6 +153,39 @@ function endpoints(raw: string): { ws: string; http: string } | null {
   return { ws, http }
 }
 
+/**
+ * 校验最小分片写法。
+ *
+ * ★ 边界全部是实测出来的（aria2-next 3.1.5，逐个 addUri 试 + getOption 复核）：
+ *   下界 = 16384（16K）：15K / 16383 拒绝，16384 / 16K 接受
+ *   上界 = 1073741824（1G）：1073741825 / 2G 拒绝
+ *   接受写法：16K / 256K / 1M / 1G / 1024K / 1.5M（带单位），
+ *             16384 / 1000000（纯字节数，只要 ≥ 16384）
+ *   拒绝写法：1K / 2K / 8K（低于下界）、1024 / 2048 / 8192（无单位且低于下界）、
+ *             abc / 1MB / 2G
+ * 填错会让 addUri 整个失败，所以在推送前先拦一道，给出可读提示。
+ */
+const MIN_SPLIT_LOWER = 16 * 1024 // 16K，实测下界
+const MIN_SPLIT_UPPER = 1024 * 1024 * 1024 // 1G，实测上界
+
+export function validateMinSplitSize(raw: string): string {
+  const v = raw.trim()
+  if (!v) return '' // 留空合法：跟随下载器
+
+  // aria2 支持 <数字>[K|M|G] 与纯字节数，也接受小数（1.5M）；允许空格（"1 M"）
+  const m = /^(\d+(?:\.\d+)?)\s*([KMGkmg])?$/.exec(v)
+  if (!m) return '格式不对，应类似 1M、256K、20M'
+
+  const num = Number(m[1])
+  const unit = (m[2] || '').toUpperCase()
+  const bytes =
+    unit === 'G' ? num * 1024 ** 3 : unit === 'M' ? num * 1024 ** 2 : unit === 'K' ? num * 1024 : num
+
+  if (bytes < MIN_SPLIT_LOWER) return '不能小于 16K（aria2 实测下限）'
+  if (bytes > MIN_SPLIT_UPPER) return '不能大于 1G（aria2 实测上限）'
+  return ''
+}
+
 /** 构造 aria2.addUri 参数 */
 function addUriParams(task: DownloadTask, cfg: RpcConfig): Record<string, any> {
   const headers: string[] = []
@@ -160,6 +209,8 @@ function addUriParams(task: DownloadTask, cfg: RpcConfig): Record<string, any> {
     // split 一起给：只设 max-connection-per-server 时 aria2 仍按全局 split 切分
     options.split = cfg.connections
   }
+  // 最小分片：留空则不传，跟随下载器自己的设置（默认 1M）
+  if (cfg.minSplitSize.trim()) options['min-split-size'] = cfg.minSplitSize.trim()
   if (headers.length) options.header = headers
   // 直链通常带签名且不支持续传探测，关掉分段冲突检测更稳
   options.continue = true
@@ -307,6 +358,10 @@ export async function pushTask(task: DownloadTask, cfg: RpcConfig): Promise<Push
 
   const eps = endpoints(cfg.endpoint)
   if (!eps) return { ok: false, error: 'RPC 地址格式不正确' }
+
+  // 最小分片填错会让 addUri 直接失败，先拦一道
+  const splitErr = validateMinSplitSize(cfg.minSplitSize)
+  if (splitErr) return { ok: false, error: `最小分片${splitErr}` }
 
   const { params } = addUriParams(task, cfg)
 
