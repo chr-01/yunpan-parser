@@ -498,6 +498,48 @@ async function main(): Promise<void> {
     void parseResponse
   }
 
+  // ------------------------------------------------------------------ 回归：hgetall 扁平数组
+  // ★ 关闭 automaticDeserialization 后，SDK 的 hgetall 返回**扁平数组**
+  //   ["field1","val1","field2","val2",...]，而非对象。
+  //   store.ts 若直接 Object.entries() 会得到索引对（"0"→"field1"），
+  //   导致配置全部读不出来、全部退回代码默认值 —— 曾造成线上
+  //   「管理员密码读不到 / 站点配置丢失」。
+  //   自测走 MemoryStore（不返回扁平数组），测不出这个问题，故在此单独断言。
+  section('hgetall 扁平数组兼容（回归）')
+  {
+    const { readFileSync } = await import('node:fs')
+    const src = readFileSync('server/utils/store.ts', 'utf8')
+
+    // 断言转换逻辑存在于 UpstashStore.hgetall 内
+    ok(src.includes('Array.isArray(raw)'), 'hgetall 必须处理扁平数组返回')
+
+    // 断言转换结果正确（复刻 store.ts 的实现逻辑）
+    const toObj = (raw: any): Record<string, string> => {
+      if (!raw) return {}
+      if (Array.isArray(raw)) {
+        const out: Record<string, string> = {}
+        for (let i = 0; i + 1 < raw.length; i += 2) out[String(raw[i])] = String(raw[i + 1] ?? '')
+        return out
+      }
+      return Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, String(v)]))
+    }
+
+    const flat = ['site_name', '我的站点', 'admin_password_hash', 'enc:v1:a:b:c']
+    const got = toObj(flat)
+    ok(got.site_name === '我的站点', '扁平数组正确转对象（field 名保留）')
+    ok(got.admin_password_hash === 'enc:v1:a:b:c', '密文值完整保留')
+    ok(!('0' in got), '不产生索引键（否则配置会被当成 key "0"）')
+
+    ok(Object.keys(toObj([])).length === 0, '空数组 → 空对象')
+    ok(Object.keys(toObj(null)).length === 0, 'null → 空对象')
+    ok(toObj({ a: '1' }).a === '1', '对象输入保持兼容')
+
+    // 奇数长度数组（数据异常）不应抛错
+    let safe = true
+    try { toObj(['only-field']) } catch { safe = false }
+    ok(safe, '奇数长度数组不抛错')
+  }
+
   // ------------------------------------------------------------------ 汇总
   console.log(`\n${'='.repeat(46)}`)
   console.log(`通过 ${pass} 项，失败 ${fail} 项`)

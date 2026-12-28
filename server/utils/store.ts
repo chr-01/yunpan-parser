@@ -215,8 +215,20 @@ class UpstashStore implements KVStore {
   }
 
   async hgetall(key: string) {
-    const raw = await this.r.hgetall<Record<string, string>>(key)
+    const raw = await this.r.hgetall<Record<string, string> | string[]>(key)
     if (!raw) return {}
+    // ★ 关闭 automaticDeserialization 后，SDK 的 hgetall 返回**扁平数组**
+    //   ["field1", "val1", "field2", "val2", ...]（空 key 返回 []），
+    //   而不是对象。必须在这里转成对象，否则上层 Object.entries 会拿到
+    //   索引对（"0"→"field1"），配置全部读不出来 —— 曾因此导致
+    //   「配置全部退回默认值 / 管理员密码读不到」。
+    if (Array.isArray(raw)) {
+      const out: Record<string, string> = {}
+      for (let i = 0; i + 1 < raw.length; i += 2) {
+        out[String(raw[i])] = String(raw[i + 1] ?? '')
+      }
+      return out
+    }
     return Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, String(v)]))
   }
 
