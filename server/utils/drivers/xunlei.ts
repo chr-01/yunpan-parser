@@ -14,6 +14,10 @@
  *   - 分享接口三种提取码状态（PASS_CODE_EMPTY / _ERROR / _NEED）都返回 HTTP 200 + 空 files，
  *     必须显式识别，否则会被误判成「目录为空」。
  *   - requests 需要 X-Device-Id 与 X-Captcha-Token（网页版 captcha_sign，9 盐算法）。
+ *   - ★ 临时目录接口 `POST /drive/v1/files` 已被风控封死（实测 2026-12：无论 action 写成
+ *     哪种形式、请求体怎么变体，一律返回 captcha_invalid / error_code 9）。
+ *     因此转存改为「优先建临时目录，失败即回退到**网盘根目录**（parent_id 传空串）」，
+ *     取到直链后立刻 batchDelete 清理。同名冲突迅雷会自动改名（如 xxx(1).zip）。
  */
 
 import { createHash, randomBytes } from 'node:crypto'
@@ -51,6 +55,15 @@ const captchaCache = new Map<string, { token: string; exp: number }>()
 
 /** 游客设备号（进程内固定，Serverless 每次冷启动会换，够用） */
 let guestDevice: string | null = null
+
+/**
+ * 登录态设备号：按账号 id 固定（进程内）。
+ *
+ * ★ 不能每次请求都新生成：device_id 与 captcha_token 强绑定，频繁换设备号会被风控
+ *   判为异常（实测 captcha/init 直接不返回 token，全链路 captcha_invalid）。
+ * ★ 也不能直接用 Cookie 里的 `wdi10.` 前缀格式 —— 网页版接口不认该格式。
+ */
+const accountDevices = new Map<string, string>()
 
 export class XunleiDriver implements Driver {
   platform() {
@@ -153,10 +166,10 @@ export class XunleiDriver implements Driver {
     const fid = String(file.fid ?? '')
     if (!fid) throw new Error('文件 ID 缺失')
 
-    // 1) 确保临时目录
+    // 1) 尝试准备临时目录；失败（接口被风控封死）则回退到网盘根目录
     const dirId = await this.ensureTempDir(account)
 
-    // 2) 转存（同步返回 trace_file_ids 映射）
+    // 2) 转存（同步返回 trace_file_ids 映射）。dirId 为空串表示直接转存到根目录
     const savedId = await this.restore(session, [fid], dirId, account)
 
     // 3) 取文件详情直链
@@ -168,49 +181,50 @@ export class XunleiDriver implements Driver {
 
     let link = String(data.links?.['application/octet-stream']?.url ?? '')
     if (!link) link = String(data.web_content_link ?? '')
-    if (!link) throw new Error('未获取到直链')
+    if (!link) {
+      // 没拿到直链也要清理掉刚转存的文件，避免污染用户网盘
+      await this.batchDelete([savedId], account, String(data.space ?? ''))
+      throw new Error('未获取到直链')
+    }
 
     // 4) 清理临时文件（直链自带签名，删除不影响下载）
-    await this.batchDelete([savedId], account)
+    await this.batchDelete([savedId], account, String(data.space ?? ''))
 
     return {
       url: link,
       filename: String(data.name ?? file.name ?? ''),
       size: Number(data.size ?? file.size ?? 0) || 0,
       headers: { 'User-Agent': DESKTOP_UA },
-      note: '登录态转存'
+      note: dirId ? '登录态转存' : '登录态转存（根目录）'
     }
   }
 
   // ------------------------------------------------------------ 辅助
 
+  /**
+   * 准备转存目标目录。
+   *
+   * 返回空串表示「直接转存到网盘根目录」。
+   * 临时目录接口 `POST /drive/v1/files` 自 2026-12 起被风控封死（captcha_invalid），
+   * 因此这里只做一次尝试，失败立刻降级，不再阻断整个取链流程。
+   */
   private async ensureTempDir(account: Account): Promise<string> {
-    const filters = encodeURIComponent('{"trashed":{"eq":false}}')
-    const url =
-      `${PAN_BASE}/drive/v1/files?parent_id=&page_token=&limit=100` +
-      `&with_audit=true&filters=${filters}&thumbnail_size=SIZE_SMALL`
-    const data = await this.pan(url, account, null, 'GET:/drive/v1/files')
-
-    for (const item of data.files ?? []) {
-      if (
-        item &&
-        typeof item === 'object' &&
-        String(item.kind ?? '') === 'drive#folder' &&
-        String(item.name ?? '') === TEMP_DIR
-      ) {
-        return String(item.id)
-      }
+    try {
+      const res = await this.pan(
+        `${PAN_BASE}/drive/v1/files`,
+        account,
+        { kind: 'drive#folder', name: TEMP_DIR, parent_id: '', space: '' },
+        'POST:/drive/v1/files'
+      )
+      const id = String(res?.id ?? '')
+      if (id) return id
+      console.warn('[yunpan] xunlei temp dir: 创建返回空 id，降级为根目录转存')
+    } catch (e: any) {
+      console.warn(
+        `[yunpan] xunlei temp dir 不可用（${e?.message || e}），降级为根目录转存`
+      )
     }
-
-    const res = await this.pan(
-      `${PAN_BASE}/drive/v1/files`,
-      account,
-      { kind: 'drive#folder', name: TEMP_DIR, parent_id: '', space: '' },
-      'POST:/drive/v1/files'
-    )
-    const id = String(res.id ?? '')
-    if (!id) throw new Error('创建临时目录失败')
-    return id
+    return ''
   }
 
   private async restore(
@@ -254,16 +268,23 @@ export class XunleiDriver implements Driver {
     return fallback
   }
 
-  private async batchDelete(ids: string[], account: Account): Promise<void> {
-    try {
-      await this.pan(
-        `${PAN_BASE}/drive/v1/files:batchDelete`,
-        account,
-        { ids, space: '' },
-        'POST:/drive/v1/files:batchDelete'
-      )
-    } catch (e: any) {
-      console.warn('[yunpan] xunlei cleanup failed:', e?.message)
+  private async batchDelete(ids: string[], account: Account, space = ''): Promise<void> {
+    if (!ids.length) return
+    // 实测 space 必须是字符串；根目录文件详情返回的 space 为 "SPACE_SAFE"。
+    // 先按文件实际 space 删，失败再退回空串重试一次，两种都被风控拦下才记警告。
+    const candidates = space ? [space, ''] : ['']
+    for (const sp of candidates) {
+      try {
+        await this.pan(
+          `${PAN_BASE}/drive/v1/files:batchDelete`,
+          account,
+          { ids, space: sp },
+          'POST:/drive/v1/files:batchDelete'
+        )
+        return
+      } catch (e: any) {
+        console.warn(`[yunpan] xunlei cleanup failed (space="${sp}"):`, e?.message)
+      }
     }
   }
 
@@ -285,9 +306,7 @@ export class XunleiDriver implements Driver {
     action: string
   ): Promise<any> {
     const token = account ? String(account.cookie ?? '').trim() : ''
-    const deviceId = account
-      ? String(account.extra?.device_id || this.newDeviceId())
-      : this.guestDeviceId()
+    const deviceId = account ? this.accountDeviceId(account) : this.guestDeviceId()
 
     const headers: Record<string, string> = {
       'User-Agent': DESKTOP_UA,
@@ -445,6 +464,23 @@ export class XunleiDriver implements Driver {
   private guestDeviceId(): string {
     if (!guestDevice) guestDevice = this.newDeviceId()
     return guestDevice
+  }
+
+  /**
+   * 登录态设备号。
+   *
+   * 优先用后台显式配置的 device_id（必须是 32 位 hex）；`wdi10.` 前缀的网页版 Cookie
+   * deviceid 不被接口接受，直接丢弃，退回进程内按账号固定的随机 32 位 hex。
+   */
+  private accountDeviceId(account: Account): string {
+    const key = String((account as any).id ?? account.cookie ?? 'default')
+    const cached = accountDevices.get(key)
+    if (cached) return cached
+
+    const preset = String(account.extra?.device_id ?? '').trim()
+    const id = /^[0-9a-f]{32}$/i.test(preset) ? preset.toLowerCase() : this.newDeviceId()
+    accountDevices.set(key, id)
+    return id
   }
 
   private newDeviceId(): string {
